@@ -26,9 +26,12 @@
  *   jd_checkck_autoenable  (可选) 自动启用恢复CK，默认 false
  *   jd_checkck_search  (可选) 青龙环境变量搜索关键词，默认 JD_COOKIE
  *
- * 通知渠道（自动优先使用青龙面板通知）：
- *   方式一：在青龙中运行，自动使用 QLAPI.systemNotify 或 ./sendNotify.js
- *   方式二：配置以下环境变量，使用内置通知：
+ * 通知渠道：
+ *   方式一（推荐）：配置本脚本专用的企业微信机器人 Key。配置后会直接调用
+ *             企业微信机器人 webhook，不读取 QYWX_AM，也不调用全局 sendNotify.js：
+ *     JD_CHECKCK_QYWX_KEY    - 本脚本专用企业微信机器人 Key
+ *     JD_CHECKCK_QYWX_URL    - （可选）完整 webhook 地址，优先于 Key
+ *   方式二：未配置专用机器人时，才使用青龙 systemNotify / ./sendNotify.js / 内置渠道：
  *     BARK_PUSH                        - Bark推送地址或key
  *     TG_BOT_TOKEN + TG_USER_ID       - Telegram机器人
  *     PUSH_KEY                         - Server酱SCKEY
@@ -56,6 +59,15 @@ const SHOW_OK = (process.env.jd_checkck_showok || 'true') !== 'false'
 const AUTO_DISABLE = process.env.jd_checkck_autodisable === 'true'
 const AUTO_ENABLE = process.env.jd_checkck_autoenable === 'true'
 const QL_SEARCH = process.env.jd_checkck_search || 'JD_COOKIE'
+
+// 本脚本专用的企业微信机器人配置。
+// 使用独立变量名，避免读取或影响全局 QYWX_AM 企业微信应用配置。
+const CHECKCK_QYWX_KEY = (
+  process.env.JD_CHECKCK_QYWX_KEY || process.env.jd_checkck_qywx_key || ''
+).trim()
+const CHECKCK_QYWX_URL = (
+  process.env.JD_CHECKCK_QYWX_URL || process.env.jd_checkck_qywx_url || ''
+).trim()
 
 // 京东API常量
 const JD_CHECK_URL = 'https://me-api.jd.com/user_new/info/GetJDUserInfoUnion?orgFlag=JD0515145'
@@ -334,6 +346,36 @@ async function runConcurrent(tasks, concurrency) {
 // ======================== 通知发送 ========================
 
 async function sendNotify(title, content) {
+  // 优先级0：本脚本专用企业微信机器人。
+  // 只要配置了专用 URL/Key，就完全绕过青龙 systemNotify 和 sendNotify.js，
+  // 因此不会使用或修改其他脚本的企业微信配置。
+  if (CHECKCK_QYWX_URL || CHECKCK_QYWX_KEY) {
+    try {
+      const webhook = CHECKCK_QYWX_URL ||
+        `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${encodeURIComponent(CHECKCK_QYWX_KEY)}`
+      const response = await fetch(webhook, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          msgtype: 'text',
+          text: { content: `${title}\n\n${content}` },
+        }),
+        timeout: 15000,
+      })
+
+      let result = {}
+      try { result = JSON.parse(response.body || '{}') } catch { /* 忽略非JSON响应 */ }
+      if (response.status >= 200 && response.status < 300 && Number(result.errcode || 0) === 0) {
+        console.log('📧 已通过本脚本专用企业微信机器人发送通知')
+        return
+      }
+      throw new Error(`HTTP ${response.status}${result.errmsg ? `: ${result.errmsg}` : ''}`)
+    } catch (e) {
+      console.log(`📧 本脚本专用企业微信机器人发送失败: ${e.message}`)
+      return
+    }
+  }
+
   // 优先级1：青龙内置 systemNotify
   if (qlApi.mode === 'builtin') {
     const ok = await qlApi.systemNotify(title, content)
