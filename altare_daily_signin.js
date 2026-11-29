@@ -2,8 +2,9 @@
 /**
  * Altare 每日奖励/签到 - 青龙面板脚本
  *
- * 必填环境变量：
- *   ALTARE_TOKEN      Altare 前端 localStorage 中的 manhattan_token
+ * 认证方式二选一：
+ *   ALTARE_LOGIN      账号密码合并变量，推荐使用 JSON 格式：{"username":"账号","password":"密码"}
+ *   ALTARE_TOKEN      Altare 前端 localStorage 中的 manhattan_token（备用）
  *
  * 可选环境变量：
  *   ALTARE_TENANT_ID  租户 ID；不填时自动从 /api/tenants 获取全部租户
@@ -18,7 +19,8 @@
 'use strict';
 
 const BASE_URL = (process.env.ALTARE_BASE_URL || 'https://console.altare.gg').replace(/\/$/, '');
-const TOKEN = (process.env.ALTARE_TOKEN || '').trim();
+let TOKEN = (process.env.ALTARE_TOKEN || '').trim();
+const LOGIN = parseLogin(process.env.ALTARE_LOGIN || '');
 const TENANT_ID = (process.env.ALTARE_TENANT_ID || '').trim();
 const TENANT_IDS = (process.env.ALTARE_TENANT_IDS || '')
   .split(',')
@@ -27,6 +29,35 @@ const TENANT_IDS = (process.env.ALTARE_TENANT_IDS || '')
 
 const title = 'Altare 每日签到';
 const results = [];
+
+function parseLogin(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return { username: '', password: '' };
+
+  // 推荐格式：JSON，账号或密码中包含特殊字符时不会被分隔符破坏。
+  if (value.startsWith('{')) {
+    try {
+      const obj = JSON.parse(value);
+      return {
+        username: String(obj.username || obj.identifier || obj.account || '').trim(),
+        password: String(obj.password || ''),
+      };
+    } catch {
+      throw new Error('ALTARE_LOGIN JSON 格式错误，应为 {"username":"账号","password":"密码"}');
+    }
+  }
+
+  // 兼容简单格式：账号----密码；密码包含 ---- 时建议改用 JSON 格式。
+  const separator = '----';
+  const index = value.indexOf(separator);
+  if (index > 0) {
+    return {
+      username: value.slice(0, index).trim(),
+      password: value.slice(index + separator.length),
+    };
+  }
+  throw new Error('ALTARE_LOGIN 格式错误，请使用 JSON：{"username":"账号","password":"密码"}');
+}
 
 function mask(value) {
   if (!value) return '';
@@ -87,13 +118,52 @@ async function request(path, options = {}) {
   }
 
   if (!response.ok) {
-    const message = body?.error || body?.message || body?.raw || `${response.status} ${response.statusText}`;
+    let message = body?.error || body?.message || body?.raw || `${response.status} ${response.statusText}`;
+    if (response.status === 401) {
+      message = 'Altare Token 已失效或被撤销，请重新复制 manhattan_token 并更新青龙变量 ALTARE_TOKEN';
+    } else if (response.status === 403) {
+      message = 'Altare 拒绝了当前 Token，请确认账号权限、团队权限和 ALTARE_TOKEN 是否正确';
+    }
     const error = new Error(String(message).slice(0, 500));
     error.status = response.status;
     error.body = body;
     throw error;
   }
   return body;
+}
+
+async function login() {
+  if (!LOGIN.username || !LOGIN.password) return false;
+
+  const path = '/api/auth/login';
+  const response = await fetchWithRetry(`${BASE_URL}${path}`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ identifier: LOGIN.username, password: LOGIN.password }),
+  }, path);
+  const text = await response.text();
+  let body;
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    body = { raw: text };
+  }
+
+  if (!response.ok) {
+    const message = body?.error || body?.message || body?.raw || `${response.status} ${response.statusText}`;
+    throw new Error(`自动登录失败：${String(message).slice(0, 400)}`);
+  }
+  if (body.challenge) {
+    throw new Error('自动登录需要邮箱验证码/二次验证，当前脚本无法自动完成');
+  }
+  if (!body.token) {
+    throw new Error(`自动登录成功但未返回 Token：${compactBody(body)}`);
+  }
+  TOKEN = String(body.token).trim();
+  return true;
 }
 
 function listFromTenantResponse(body) {
@@ -128,6 +198,27 @@ function compactBody(body) {
     if (body[key] !== undefined) pick[key] = body[key];
   }
   return Object.keys(pick).length ? JSON.stringify(pick) : JSON.stringify(body).slice(0, 500);
+}
+
+function centsToBolts(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? (number / 100).toFixed(2) : null;
+}
+
+function formatClaimResult(body) {
+  if (!body || typeof body !== 'object') return compactBody(body);
+  if (body.ok === true && body.totalRewardCents !== undefined) {
+    const reward = centsToBolts(body.totalRewardCents);
+    const balance = centsToBolts(body.balanceCents);
+    const base = centsToBolts(body.baseRewardCents);
+    const bonus = centsToBolts(body.streakBonusCents);
+    const parts = [`签到成功，获得 ${reward} Bolts`];
+    if (base !== null && bonus !== null) parts.push(`基础奖励 ${base} + 连续奖励 ${bonus}`);
+    if (balance !== null) parts.push(`当前余额 ${balance} Bolts`);
+    if (body.newStreak !== undefined) parts.push(`连续签到 ${body.newStreak} 天`);
+    return parts.join('；');
+  }
+  return compactBody(body);
 }
 
 function isAlreadyClaimedError(error) {
@@ -177,7 +268,7 @@ async function claimOne(tenant) {
       method: 'POST',
       body: '{}',
     });
-    results.push(`${prefix} 签到成功 ${compactBody(body)}`);
+    results.push(`${prefix} ${formatClaimResult(body)}`);
   } catch (error) {
     // 状态接口和领取接口之间可能发生竞态；接口返回此消息时也视为当天已完成。
     if (isAlreadyClaimedError(error)) {
@@ -220,8 +311,19 @@ async function notify(message) {
 }
 
 (async () => {
-  if (!TOKEN) {
-    const message = '未配置 ALTARE_TOKEN。请在青龙环境变量中填写 Altare 的 manhattan_token。';
+  if (LOGIN.username && LOGIN.password) {
+    try {
+      await login();
+      console.log(`自动登录成功，使用新 Token：${mask(TOKEN)}`);
+    } catch (error) {
+      const message = error.message;
+      console.log(message);
+      await notify(message);
+      process.exitCode = 1;
+      return;
+    }
+  } else if (!TOKEN) {
+    const message = '未配置认证信息。请配置 ALTARE_LOGIN，或配置 ALTARE_TOKEN。';
     console.log(message);
     await notify(message);
     process.exitCode = 1;
