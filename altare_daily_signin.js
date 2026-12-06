@@ -4,7 +4,7 @@
  *
  * 认证方式二选一：
  *   ALTARE_LOGIN      账号密码合并变量，推荐使用 JSON 格式：{"username":"账号","password":"密码"}
- *   ALTARE_TOKEN      Altare 前端 localStorage 中的 manhattan_token（备用）
+ *   ALTARE_TOKEN      Altare 前端 localStorage 中的 manhattan_token（自动登录触发验证时备用）
  *
  * 可选环境变量：
  *   ALTARE_TENANT_ID  租户 ID；不填时自动从 /api/tenants 获取全部租户
@@ -316,11 +316,15 @@ async function notify(message) {
       await login();
       console.log(`自动登录成功，使用新 Token：${mask(TOKEN)}`);
     } catch (error) {
-      const message = error.message;
-      console.log(message);
-      await notify(message);
-      process.exitCode = 1;
-      return;
+      if (TOKEN && error.message.includes('需要邮箱验证码/二次验证')) {
+        console.log(`${error.message}，改用 ALTARE_TOKEN 继续尝试`);
+      } else {
+        const message = error.message;
+        console.log(message);
+        await notify(message);
+        process.exitCode = 1;
+        return;
+      }
     }
   } else if (!TOKEN) {
     const message = '未配置认证信息。请配置 ALTARE_LOGIN，或配置 ALTARE_TOKEN。';
