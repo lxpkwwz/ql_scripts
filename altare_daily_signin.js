@@ -29,6 +29,7 @@ const TENANT_IDS = (process.env.ALTARE_TENANT_IDS || '')
 
 const title = 'Altare 每日签到';
 const results = [];
+let authFailed = false;
 
 function parseLogin(raw) {
   const value = String(raw || '').trim();
@@ -105,31 +106,50 @@ async function request(path, options = {}) {
     headers['Idempotency-Key'] = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
 
-  const response = await fetchWithRetry(`${BASE_URL}${path}`, {
-    ...options,
-    headers,
-  }, path);
-  const text = await response.text();
-  let body;
-  try {
-    body = text ? JSON.parse(text) : {};
-  } catch {
-    body = { raw: text };
-  }
-
-  if (!response.ok) {
-    let message = body?.error || body?.message || body?.raw || `${response.status} ${response.statusText}`;
-    if (response.status === 401) {
-      message = 'Altare Token 已失效或被撤销，请重新复制 manhattan_token 并更新青龙变量 ALTARE_TOKEN';
-    } else if (response.status === 403) {
-      message = 'Altare 拒绝了当前 Token，请确认账号权限、团队权限和 ALTARE_TOKEN 是否正确';
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const response = await fetchWithRetry(`${BASE_URL}${path}`, {
+      ...options,
+      headers,
+    }, path);
+    const text = await response.text();
+    let body;
+    try {
+      body = text ? JSON.parse(text) : {};
+    } catch {
+      body = { raw: text };
     }
-    const error = new Error(String(message).slice(0, 500));
-    error.status = response.status;
-    error.body = body;
-    throw error;
+
+    const rawMessage = String(body?.error || body?.message || body?.raw || `${response.status} ${response.statusText}`);
+    const shouldRetry = [429, 502, 503, 504].includes(response.status)
+      || /heavy traffic|try again in a few seconds|temporarily unavailable|rate limit/i.test(rawMessage);
+
+    if (!response.ok && shouldRetry && attempt < 3) {
+      const retryAfter = Number(response.headers.get('retry-after'));
+      const waitSeconds = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter, 15)
+        : 3 * attempt;
+      console.log(`${path} 服务器繁忙（${response.status}），${attempt}/3，${waitSeconds} 秒后重试`);
+      await sleep(waitSeconds * 1000);
+      continue;
+    }
+
+    if (!response.ok) {
+      let message = rawMessage;
+      if (response.status === 401) {
+        authFailed = true;
+        message = 'Altare Token 已失效或被撤销，请重新复制 manhattan_token 并更新青龙变量 ALTARE_TOKEN';
+      } else if (response.status === 403) {
+        message = 'Altare 拒绝了当前 Token，请确认账号权限、团队权限和 ALTARE_TOKEN 是否正确';
+      } else if (shouldRetry) {
+        message = `Altare 暂时繁忙，重试 3 次后仍未成功：${rawMessage}`;
+      }
+      const error = new Error(String(message).slice(0, 500));
+      error.status = response.status;
+      error.body = body;
+      throw error;
+    }
+    return body;
   }
-  return body;
 }
 
 async function login() {
@@ -310,30 +330,7 @@ async function notify(message) {
   return false;
 }
 
-(async () => {
-  if (LOGIN.username && LOGIN.password) {
-    try {
-      await login();
-      console.log(`自动登录成功，使用新 Token：${mask(TOKEN)}`);
-    } catch (error) {
-      if (TOKEN && error.message.includes('需要邮箱验证码/二次验证')) {
-        console.log(`${error.message}，改用 ALTARE_TOKEN 继续尝试`);
-      } else {
-        const message = error.message;
-        console.log(message);
-        await notify(message);
-        process.exitCode = 1;
-        return;
-      }
-    }
-  } else if (!TOKEN) {
-    const message = '未配置认证信息。请配置 ALTARE_LOGIN，或配置 ALTARE_TOKEN。';
-    console.log(message);
-    await notify(message);
-    process.exitCode = 1;
-    return;
-  }
-
+async function runOnce() {
   console.log(`使用 Token：${mask(TOKEN)}，接口：${BASE_URL}`);
   try {
     const tenants = await getTenants();
@@ -341,6 +338,45 @@ async function notify(message) {
     for (const tenant of tenants) await claimOne(tenant);
   } catch (error) {
     results.push(`初始化失败：${error.message}`);
+  }
+}
+
+(async () => {
+  if (!TOKEN && !LOGIN.username) {
+    const message = '未配置认证信息。请配置 ALTARE_LOGIN，或配置 ALTARE_TOKEN。';
+    console.log(message);
+    await notify(message);
+    process.exitCode = 1;
+    return;
+  }
+
+  // 优先使用已有 Token，避免每天登录触发邮箱验证和风控。
+  if (TOKEN) {
+    await runOnce();
+  }
+
+  // 只有 Token 明确失效时，才使用账号密码重新登录并重试一次。
+  if (authFailed && LOGIN.username && LOGIN.password) {
+    console.log('ALTARE_TOKEN 已失效，开始尝试账号密码登录');
+    results.length = 0;
+    authFailed = false;
+    try {
+      await login();
+      console.log(`自动登录成功，使用新 Token：${mask(TOKEN)}`);
+      await runOnce();
+    } catch (error) {
+      const message = error.message;
+      console.log(message);
+      results.push(message);
+    }
+  } else if (!TOKEN && LOGIN.username && LOGIN.password) {
+    try {
+      await login();
+      console.log(`自动登录成功，使用新 Token：${mask(TOKEN)}`);
+      await runOnce();
+    } catch (error) {
+      results.push(error.message);
+    }
   }
 
   const message = results.join('\n') || '没有可报告的结果';
