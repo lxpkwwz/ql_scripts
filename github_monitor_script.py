@@ -17,8 +17,8 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 
 # 待监控的仓库列表，格式：用户名/仓库名
 REPOS = [
+    "muyuewang/qq-farm-bot-404",
     "BuildAtDawn/qq-farm-bot",
-    "liyangpengs/qq-farm-bot",
 
     "develop202/kgcheckin",
     "bia-pain-bache/BPB-Worker-Panel",
